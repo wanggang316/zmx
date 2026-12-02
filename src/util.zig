@@ -496,6 +496,14 @@ fn parseDecimal(buf: []const u8, pos: *usize) ?u32 {
 /// is a key combination like up-arrow, backspace, enter, ctrl+f, etc.
 pub fn isUserInput(payload: []const u8) bool {
     var parser = ghostty_vt.Parser.init();
+    return isUserInputWith(&parser, payload);
+}
+
+/// `isUserInput` for one chunk of a client's input stream. The parser is
+/// the client's own and carries over between chunks: a terminal's report
+/// can arrive split in two, and its second half, parsed alone, reads as
+/// typed text (the tail of an OSC reply is plain characters and a BEL).
+pub fn isUserInputWith(parser: *ghostty_vt.Parser, payload: []const u8) bool {
     for (payload) |c| {
         const actions = parser.next(c);
         for (actions) |action_opt| {
@@ -1717,6 +1725,17 @@ test "isUserInput: string reports excluded" {
     try testing.expect(!isUserInput("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\"));
     try testing.expect(!isUserInput("\x1b]11;rgb:1e1e/1e1e/1e1e\x07"));
     try testing.expect(!isUserInput("\x1bP>|ghostty 1.3.1\x1b\\"));
+}
+
+test "isUserInputWith: a report split across chunks stays a report" {
+    // Ghostty's answer to the OSC 7501 query, cut where a 4 KiB read cut it.
+    var parser = ghostty_vt.Parser.init();
+    try testing.expect(!isUserInputWith(&parser, "\x1bP>|ghostty 1.3.1\x1b\\\x1b[?5u\x1b]7501;?:states=idle:kinds=permiss"));
+    try testing.expect(!isUserInputWith(&parser, "ion,question,auth\x07\x1b[?62;22;52c"));
+    // Typing after it is typing again.
+    try testing.expect(isUserInputWith(&parser, "ls\r"));
+    // Parsed alone, the second half would read as typed text.
+    try testing.expect(isUserInput("ion,question,auth\x07"));
 }
 
 test "isUserInput: mouse events (CSI M) excluded" {

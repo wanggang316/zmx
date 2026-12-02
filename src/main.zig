@@ -554,6 +554,13 @@ const Client = struct {
     // When the client last sent .Init, user input, or .Claim (see
     // Daemon.markActive). Picks the hand-back target.
     last_active_ns: u64 = 0,
+    // Classifies this client's input as typing or as reports. It carries
+    // over between chunks, since a report can arrive split in two.
+    input_parser: ghostty_vt.Parser = ghostty_vt.Parser.init(),
+    // Set once the client sends a report: it is a terminal that answers
+    // the program's queries. A client that only takes part for its window
+    // size (codans opens one for a phone) never does.
+    answers_queries: bool = false,
     read_buf: ipc.SocketBuffer,
     write_buf: std.ArrayList(u8),
 
@@ -764,6 +771,49 @@ test "has_terminal_client follows terminal clients, not passive ones" {
 
     daemon.handleDetachAll();
     try std.testing.expect(!daemon.has_terminal_client);
+}
+
+test "a terminal's reports pass a leader that never answers queries" {
+    const alloc = std.testing.allocator;
+    var cfg: Cfg = undefined;
+    var daemon = Daemon{
+        .running = true,
+        .cfg = &cfg,
+        .alloc = alloc,
+        .clients = .empty,
+        .session_name = "test",
+        .socket_path = "",
+        .pid = 0,
+        .created_at = 0,
+        .leader_client_fd = null,
+        .has_terminal_client = true,
+    };
+    defer daemon.clients.deinit(alloc);
+    defer daemon.pty_write_buf.deinit(alloc);
+    defer daemon.handleDetachAll();
+    // A participant that only brings its size leads; a terminal is attached too.
+    try daemon.clients.append(alloc, try testClient(alloc, true));
+    try daemon.clients.append(alloc, try testClient(alloc, true));
+    const participant = daemon.clients.items[0];
+    const terminal = daemon.clients.items[1];
+    daemon.leader_client_fd = participant.socket_fd;
+
+    // The terminal answers a query in two chunks: both reach the program,
+    // whole and in order, and the lead stays where it is.
+    try daemon.handleInput(terminal, "\x1b]7501;?:states=idle:kinds=permiss");
+    try daemon.handleInput(terminal, "ion,question,auth\x07");
+    try std.testing.expectEqualStrings(
+        "\x1b]7501;?:states=idle:kinds=permission,question,auth\x07",
+        daemon.pty_write_buf.items,
+    );
+    try std.testing.expectEqual(participant.socket_fd, daemon.leader_client_fd.?);
+
+    // Once the leader is a terminal that answers too, the other's reports
+    // are dropped: the program must not get every answer twice.
+    daemon.pty_write_buf.clearRetainingCapacity();
+    try daemon.handleInput(participant, "\x1b[?62;22c");
+    try daemon.handleInput(terminal, "\x1b[?62;22c");
+    try std.testing.expectEqualStrings("\x1b[?62;22c", daemon.pty_write_buf.items);
 }
 
 /// Feeds `pty_output` to a session that had a client before, attaches a
@@ -1280,15 +1330,18 @@ const Daemon = struct {
     pub fn handleInput(self: *Daemon, client: *Client, payload: []const u8) !void {
         if (client.is_observer) return;
         std.log.debug("buffering pty input data={x}", .{payload});
+        const is_user_input = util.isUserInputWith(&client.input_parser, payload);
+        if (!is_user_input and payload.len > 0) client.answers_queries = true;
+
         // client is leader, send entire payload (ansi escape codes + text)
         if (self.leader_client_fd == client.socket_fd) {
-            if (util.isUserInput(payload)) self.markActive(client);
+            if (is_user_input) self.markActive(client);
             self.queuePtyInput(payload);
             return;
         }
 
         // check if leader needs to be updated by detecting any user input
-        if (util.isUserInput(payload)) {
+        if (is_user_input) {
             // A client without a window (never sent .Init, e.g. `zmx send`)
             // types through without taking the lead: the lead decides the
             // PTY size and it has none. Taking it would also make its
@@ -1298,7 +1351,25 @@ const Daemon = struct {
                 try self.setLeader(client);
             }
             self.queuePtyInput(payload);
+            return;
         }
+
+        // A report from a terminal that does not lead. With two terminals
+        // attached both answer every query, so only the leader's answers
+        // pass. A leader that never answers (it takes part for its size
+        // only) leaves the program without any answer, though: then this
+        // terminal's reports pass, without moving the lead.
+        if (client.has_init and !self.leaderAnswersQueries()) self.queuePtyInput(payload);
+    }
+
+    /// Whether the leader is a terminal that answers the program's
+    /// queries. False without a leader.
+    fn leaderAnswersQueries(self: *Daemon) bool {
+        const leader_fd = self.leader_client_fd orelse return false;
+        for (self.clients.items) |client| {
+            if (client.socket_fd == leader_fd) return client.answers_queries;
+        }
+        return false;
     }
 
     pub fn handleSwitch(self: *Daemon, session_name: []const u8) !void {
