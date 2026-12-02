@@ -503,6 +503,13 @@ pub fn isUserInput(payload: []const u8) bool {
             switch (action) {
                 .print => return true, // printable characters
                 .csi_dispatch => |csi| {
+                    // A private marker (CSI ? … / CSI > … / CSI < …) makes
+                    // the sequence a report the terminal sends on its own,
+                    // never a key: the kitty keyboard flags a program asks
+                    // for at startup come back as CSI ? flags u, and
+                    // counting that as typing would hand the lead to
+                    // whichever attached terminal answered.
+                    if (csi.intermediates.len > 0) continue;
                     // kitty keyboard: CSI ... u or CSI ... ~
                     // legacy modified keys: CSI 27 ; ... ~
                     // arrow/function keys with modifiers: CSI 1 ; <mod> A-D
@@ -1660,6 +1667,18 @@ test "isUserInput: kitty keyboard sequences" {
     // Kitty keyboard protocol uses CSI u
     try testing.expect(isUserInput("\x1b[11;2u")); // F1 with modifier
     try testing.expect(isUserInput("\x1b[12;2u")); // F2 with modifier
+}
+
+test "isUserInput: terminal reports excluded" {
+    // Replies to a program's queries are sent by the terminal, not typed.
+    try testing.expect(!isUserInput("\x1b[?0u")); // kitty keyboard flags
+    try testing.expect(!isUserInput("\x1b[?1u"));
+    try testing.expect(!isUserInput("\x1b[?62;22c")); // primary device attributes
+    try testing.expect(!isUserInput("\x1b[>1;10;0c")); // secondary device attributes
+    try testing.expect(!isUserInput("\x1b[?2026;2$y")); // mode report
+    try testing.expect(!isUserInput("\x1b[12;40R")); // cursor position
+    // A key after a report is still typing.
+    try testing.expect(isUserInput("\x1b[?0u\x1b[97;5u"));
 }
 
 test "isUserInput: mouse events (CSI M) excluded" {
