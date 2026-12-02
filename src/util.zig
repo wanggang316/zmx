@@ -516,6 +516,13 @@ pub fn isUserInput(payload: []const u8) bool {
                     if (csi.final == 'u' or csi.final == '~') return true;
                     // modified arrow keys (e.g., Ctrl+F sends CSI 1;5C in legacy mode)
                     if (csi.final >= 'A' and csi.final <= 'D' and csi.params.len > 1) return true;
+                    // plain arrows, Home, End and Shift+Tab carry no
+                    // parameters; with one they are cursor movement, which
+                    // no terminal sends as input
+                    if (csi.params.len == 0) switch (csi.final) {
+                        'A', 'B', 'C', 'D', 'H', 'F', 'Z' => return true,
+                        else => {},
+                    };
                     // mouse events: CSI M (basic) or CSI < (SGR extended) - EXCLUDE these
                     // only intentional keyboard input should trigger leader switch
                     if (csi.final == 'M' or csi.final == '<') return false;
@@ -523,15 +530,22 @@ pub fn isUserInput(payload: []const u8) bool {
                     // these are automatic terminal events, not user typing
                     if (csi.final == 'I' or csi.final == 'O') return false;
                 },
-                .execute => |code| {
-                    // looking for CR, LF, tab, and backspace
-                    if (code == 0x0D or code == 0x0A or code == 0x09 or code == 0x08) return true;
+                // Every control character is a key: Enter, Tab and
+                // Backspace, and equally Ctrl+C, Ctrl+D or Ctrl+Z. A client
+                // that is not the leader must be able to interrupt a job;
+                // input that is not user input is dropped for it.
+                .execute => return true,
+                // Alt+key is ESC then the key. The string terminator that
+                // ends a DCS or OSC report (ESC \) is not a key.
+                .esc_dispatch => |esc| {
+                    if (esc.final != '\\') return true;
                 },
                 else => {},
             }
         }
     }
-    return false;
+    // The Escape key alone: the parser is still waiting for what follows.
+    return payload.len == 1 and payload[0] == 0x1b;
 }
 
 pub fn serializeTerminalState(alloc: std.mem.Allocator, term: *ghostty_vt.Terminal) ?[]const u8 {
@@ -1679,6 +1693,30 @@ test "isUserInput: terminal reports excluded" {
     try testing.expect(!isUserInput("\x1b[12;40R")); // cursor position
     // A key after a report is still typing.
     try testing.expect(isUserInput("\x1b[?0u\x1b[97;5u"));
+}
+
+test "isUserInput: control keys" {
+    try testing.expect(isUserInput("\x03")); // Ctrl+C
+    try testing.expect(isUserInput("\x04")); // Ctrl+D
+    try testing.expect(isUserInput("\x1a")); // Ctrl+Z
+    try testing.expect(isUserInput("\x7f")); // Backspace as DEL
+    try testing.expect(isUserInput("\x1b")); // Escape
+    try testing.expect(isUserInput("\x1bb")); // Alt+B
+}
+
+test "isUserInput: plain arrows, home, end and shift-tab" {
+    try testing.expect(isUserInput("\x1b[A"));
+    try testing.expect(isUserInput("\x1b[D"));
+    try testing.expect(isUserInput("\x1b[H"));
+    try testing.expect(isUserInput("\x1b[F"));
+    try testing.expect(isUserInput("\x1b[Z"));
+}
+
+test "isUserInput: string reports excluded" {
+    // Replies that end in a string terminator: colours, XTVERSION.
+    try testing.expect(!isUserInput("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\"));
+    try testing.expect(!isUserInput("\x1b]11;rgb:1e1e/1e1e/1e1e\x07"));
+    try testing.expect(!isUserInput("\x1bP>|ghostty 1.3.1\x1b\\"));
 }
 
 test "isUserInput: mouse events (CSI M) excluded" {
